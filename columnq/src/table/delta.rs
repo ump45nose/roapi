@@ -2,6 +2,8 @@ use snafu::prelude::*;
 use std::sync::Arc;
 
 use datafusion::datasource::TableProvider;
+use datafusion::execution::session_state::SessionStateBuilder;
+use datafusion::execution::TaskContext;
 use datafusion::physical_plan::collect;
 use deltalake::DeltaTableBuilder;
 use object_store::DynObjectStore;
@@ -184,20 +186,35 @@ async fn cast_datafusion_table(
 pub async fn to_mem_table(
     delta_table: deltalake::DeltaTable,
     blob_type: io::BlobStoreType,
-    _batch_size: usize,
+    batch_size: usize,
     dfctx: datafusion::execution::context::SessionContext,
 ) -> Result<Arc<dyn TableProvider>, table::Error> {
     let provider = cast_datafusion_table(delta_table, blob_type).await?;
     let schema = provider.schema();
 
-    let exec = provider
-        .scan(&dfctx.state(), None, &[], None)
-        .await
-        .map_err(|e| table::Error::LoadDelta {
-            source: Box::new(Error::CreateMemTable { source: e }),
-        })?;
+    // The table's own batch size applies to this load only: scan and collect
+    // through a copy of the session state, leaving the caller's configuration
+    // and runtime unchanged.
+    let state = dfctx.state();
+    let state = if batch_size > 0 && state.config().options().execution.batch_size != batch_size {
+        let mut config = state.config().clone();
+        config.options_mut().execution.batch_size = batch_size;
+        SessionStateBuilder::new_from_existing(state)
+            .with_config(config)
+            .build()
+    } else {
+        state
+    };
 
-    let batches = collect(exec, dfctx.task_ctx())
+    let exec =
+        provider
+            .scan(&state, None, &[], None)
+            .await
+            .map_err(|e| table::Error::LoadDelta {
+                source: Box::new(Error::CreateMemTable { source: e }),
+            })?;
+
+    let batches = collect(exec, Arc::new(TaskContext::from(&state)))
         .await
         .map_err(|e| table::Error::LoadDelta {
             source: Box::new(Error::CreateMemTable { source: e }),
@@ -322,6 +339,40 @@ mod tests {
             .map(|b| b.column(when_idx).null_count())
             .sum();
         assert_eq!(nulls, 0, "partition column `when` must be populated");
+    }
+
+    #[tokio::test]
+    async fn load_partitioned_delta_honors_the_table_batch_size() {
+        let ctx = SessionContext::new();
+        let mut source = TableSource::new(
+            "partitioned".to_string(),
+            test_data_path("partitioned-delta"),
+        )
+        .with_option(TableLoadOption::delta(TableOptionDelta {
+            use_memory_table: true,
+        }));
+        source.batch_size = 1;
+
+        let t = to_loaded_table(&source, &ctx).await.unwrap().table;
+        let batches = collect(
+            t.scan(&ctx.state(), None, &[], None).await.unwrap(),
+            ctx.task_ctx(),
+        )
+        .await
+        .unwrap();
+
+        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(rows, 3);
+        assert!(
+            batches.iter().all(|b| b.num_rows() <= 1),
+            "the table's batch size must cap each batch: {:?}",
+            batches.iter().map(|b| b.num_rows()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            ctx.state().config().options().execution.batch_size,
+            TableSource::default_batch_size(),
+            "the caller's session configuration must stay unchanged"
+        );
     }
 
     fn validate_statistics(stats: Statistics) {
